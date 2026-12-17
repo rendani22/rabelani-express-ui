@@ -188,6 +188,8 @@ export function CreatePackageDialog({
         qc.invalidateQueries({ queryKey: ['orders'] })
         qc.invalidateQueries({ queryKey: ['dashboard'] })
         qc.invalidateQueries({ queryKey: ['inventory'] })
+        // trg_set_package_receiver auto-creates a customer for a new email.
+        qc.invalidateQueries({ queryKey: ['receivers'] })
         reset()
         onOpenChange(false)
       } else {

@@ -173,7 +173,7 @@ export function PackageDetailsPanel({
     [audit.data],
   )
   const actors = useQuery({
-    queryKey: ['staff-names', actorIds],
+    queryKey: ['staff', 'names', actorIds],
     queryFn: () => getStaffNamesByIds(actorIds),
     enabled: actorIds.length > 0,
   })
