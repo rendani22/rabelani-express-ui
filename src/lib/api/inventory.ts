@@ -240,14 +240,7 @@ export async function listRecentMovements(limit = 100): Promise<RecentMovement[]
 // Movement logging (internal, fire-and-forget)
 // ============================================================================
 
-/**
- * Insert a movement record. Fire-and-forget — errors are logged, not thrown.
- * The `user_id` is resolved from the current auth session.
- *
- * Note (deviation from Angular): the service read the user id synchronously
- * from a cached signal; here it is fetched via `supabase.auth.getUser()`.
- */
-async function logMovement(payload: {
+interface MovementPayload {
   item_id: string
   delta: number
   quantity_before: number
@@ -255,20 +248,35 @@ async function logMovement(payload: {
   source: InventoryMovementSource
   reference?: string | null
   note?: string | null
-}): Promise<void> {
+}
+
+/**
+ * Insert one or more movement records in a single request. Fire-and-forget —
+ * errors are logged, not thrown. The `user_id` is resolved once from the
+ * current auth session and stamped on every row.
+ *
+ * Note (deviation from Angular): the service read the user id synchronously
+ * from a cached signal; here it is fetched via `supabase.auth.getUser()`.
+ */
+async function logMovement(payload: MovementPayload | MovementPayload[]): Promise<void> {
+  const payloads = Array.isArray(payload) ? payload : [payload]
+  if (!payloads.length) return
+
   const { data: auth } = await supabase.auth.getUser()
   const userId = auth.user?.id ?? null
 
-  const { error } = await supabase.from('inventory_movements').insert({
-    item_id: payload.item_id,
-    user_id: userId,
-    delta: payload.delta,
-    quantity_before: payload.quantity_before,
-    quantity_after: payload.quantity_after,
-    source: payload.source,
-    reference: payload.reference ?? null,
-    note: payload.note ?? null,
-  })
+  const { error } = await supabase.from('inventory_movements').insert(
+    payloads.map((p) => ({
+      item_id: p.item_id,
+      user_id: userId,
+      delta: p.delta,
+      quantity_before: p.quantity_before,
+      quantity_after: p.quantity_after,
+      source: p.source,
+      reference: p.reference ?? null,
+      note: p.note ?? null,
+    })),
+  )
 
   if (error) {
     logger.warn(error, { op: 'inventory.logMovement' })
@@ -367,27 +375,21 @@ export async function toggleInventoryItemActive(item: InventoryItem): Promise<In
 }
 
 /**
- * Set `is_active` on many items in parallel. Bypasses `updateInventoryItem`
+ * Set `is_active` on many items in one request. Bypasses `updateInventoryItem`
  * (no quantity change → no movement to log). Ported from
- * `InventoryService.bulkToggleActive()`; throws on the first row error.
+ * `InventoryService.bulkToggleActive()`.
  */
 export async function bulkSetInventoryActive(ids: string[], active: boolean): Promise<void> {
   if (!ids.length) return
-  const results = await Promise.all(
-    ids.map((id) => supabase.from('inventory_items').update({ is_active: active }).eq('id', id)),
-  )
-  const firstError = results.find((r) => r.error)?.error
-  if (firstError) throw firstError
+  const { error } = await supabase.from('inventory_items').update({ is_active: active }).in('id', ids)
+  if (error) throw error
 }
 
-/** Permanently delete many items in parallel. Ported from `InventoryService.bulkDelete()`. */
+/** Permanently delete many items in one request. Ported from `InventoryService.bulkDelete()`. */
 export async function bulkDeleteInventoryItems(ids: string[]): Promise<void> {
   if (!ids.length) return
-  const results = await Promise.all(
-    ids.map((id) => supabase.from('inventory_items').delete().eq('id', id)),
-  )
-  const firstError = results.find((r) => r.error)?.error
-  if (firstError) throw firstError
+  const { error } = await supabase.from('inventory_items').delete().in('id', ids)
+  if (error) throw error
 }
 
 /**
@@ -437,95 +439,110 @@ export async function restockInventoryItem(
   return updated
 }
 
+/** Before/after quantity for one item touched by {@link adjustInventoryQuantities}. */
+export interface InventoryAdjustment {
+  readonly itemId: string
+  readonly quantityBefore: number
+  readonly quantityAfter: number
+}
+
 /**
- * Deduct stock for a list of items consumed by a package. Uses parallel atomic
- * `decrement_inventory_quantity` RPCs (stock may go negative = backorder).
- * Ported from `InventoryService.deductStock()`.
+ * Apply signed quantity deltas (positive = add stock, negative = consume) to
+ * many inventory items in ONE round trip via the `adjust_inventory_quantities`
+ * RPC. Duplicate ids are summed. Stock may go negative (= backorder). Returns
+ * the exact before/after quantity per item, read atomically from the UPDATE,
+ * so movement rows are accurate even under concurrent edits.
  *
- * Note (deviation from Angular): before-quantities come from a `select … in`
- * read rather than the in-memory signal.
+ * Replaces the old read-quantities + one-`decrement_inventory_quantity`-call-
+ * per-item pattern (an N+1 that also raced on `quantity_before`).
+ */
+export async function adjustInventoryQuantities(
+  deltas: ReadonlyArray<{ inventoryItemId: string; delta: number }>,
+): Promise<Map<string, InventoryAdjustment>> {
+  const result = new Map<string, InventoryAdjustment>()
+  const summed = new Map<string, number>()
+  for (const { inventoryItemId, delta } of deltas) {
+    summed.set(inventoryItemId, (summed.get(inventoryItemId) ?? 0) + delta)
+  }
+  const payload = [...summed]
+    .filter(([, delta]) => delta !== 0)
+    .map(([item_id, delta]) => ({ item_id, delta }))
+  if (!payload.length) return result
+
+  const { data, error } = await supabase.rpc('adjust_inventory_quantities', { p_deltas: payload })
+  if (error) throw error
+
+  for (const row of (data ?? []) as Array<{
+    item_id: string
+    quantity_before: number
+    quantity_after: number
+  }>) {
+    result.set(row.item_id, {
+      itemId: row.item_id,
+      quantityBefore: row.quantity_before,
+      quantityAfter: row.quantity_after,
+    })
+  }
+  return result
+}
+
+/**
+ * Adjust stock for a package's items and record one movement per item, in two
+ * requests total (one RPC + one batched movement insert) regardless of item
+ * count. `sign` is -1 to consume stock, +1 to return it.
+ */
+async function applyPackageStockChange(
+  items: ReadonlyArray<{ inventoryItemId: string; quantity: number }>,
+  sign: 1 | -1,
+  movement: { source: InventoryMovementSource; reference: string | null; note: string | null },
+): Promise<void> {
+  if (!items.length) return
+
+  const adjusted = await adjustInventoryQuantities(
+    items.map(({ inventoryItemId, quantity }) => ({ inventoryItemId, delta: sign * quantity })),
+  )
+
+  await logMovement(
+    [...adjusted.values()].map((a) => ({
+      item_id: a.itemId,
+      delta: a.quantityAfter - a.quantityBefore,
+      quantity_before: a.quantityBefore,
+      quantity_after: a.quantityAfter,
+      ...movement,
+    })),
+  )
+}
+
+/**
+ * Deduct stock for a list of items consumed by a package (stock may go
+ * negative = backorder) and log a `package_deduct` movement per item.
+ * Ported from `InventoryService.deductStock()`.
  */
 export async function deductStock(
   items: Array<{ inventoryItemId: string; quantity: number }>,
   packageReference?: string,
 ): Promise<void> {
-  if (!items.length) return
-
-  const beforeMap = await readQuantities(items.map((i) => i.inventoryItemId))
-
-  await Promise.all(
-    items.map(({ inventoryItemId, quantity }) =>
-      supabase.rpc('decrement_inventory_quantity', {
-        item_id: inventoryItemId,
-        decrement_by: quantity,
-      }),
-    ),
-  )
-
-  for (const { inventoryItemId, quantity } of items) {
-    const quantityBefore = beforeMap.get(inventoryItemId) ?? 0
-    const quantityAfter = quantityBefore - quantity
-    void logMovement({
-      item_id: inventoryItemId,
-      delta: quantityAfter - quantityBefore,
-      quantity_before: quantityBefore,
-      quantity_after: quantityAfter,
-      source: 'package_deduct',
-      reference: packageReference ?? null,
-    })
-  }
+  await applyPackageStockChange(items, -1, {
+    source: 'package_deduct',
+    reference: packageReference ?? null,
+    note: null,
+  })
 }
 
 /**
  * Return stock to inventory for items previously consumed by a package (e.g.
- * when an order is deleted). Increments via the same atomic RPC with a negative
- * decrement and logs a `restock` movement.
+ * when an order is deleted) and log a `restock` movement per item.
  * Ported from `InventoryService.returnStock()`.
  */
 export async function returnStock(
   items: Array<{ inventoryItemId: string; quantity: number }>,
   packageReference?: string,
 ): Promise<void> {
-  if (!items.length) return
-
-  const beforeMap = await readQuantities(items.map((i) => i.inventoryItemId))
-
-  await Promise.all(
-    items.map(({ inventoryItemId, quantity }) =>
-      supabase.rpc('decrement_inventory_quantity', {
-        item_id: inventoryItemId,
-        decrement_by: -quantity,
-      }),
-    ),
-  )
-
-  for (const { inventoryItemId, quantity } of items) {
-    const quantityBefore = beforeMap.get(inventoryItemId) ?? 0
-    const quantityAfter = quantityBefore + quantity
-    void logMovement({
-      item_id: inventoryItemId,
-      delta: quantity,
-      quantity_before: quantityBefore,
-      quantity_after: quantityAfter,
-      source: 'restock',
-      reference: packageReference ?? null,
-      note: packageReference
-        ? `Returned from deleted package ${packageReference}`
-        : 'Returned from deleted package',
-    })
-  }
-}
-
-/** Read current quantities for a set of item ids into a Map (helper for stock adjustments). */
-async function readQuantities(ids: string[]): Promise<Map<string, number>> {
-  const map = new Map<string, number>()
-  if (!ids.length) return map
-  const { data } = await supabase
-    .from('inventory_items')
-    .select('id, quantity')
-    .in('id', [...new Set(ids)])
-  for (const row of (data ?? []) as Array<{ id: string; quantity: number }>) {
-    map.set(row.id, row.quantity)
-  }
-  return map
+  await applyPackageStockChange(items, 1, {
+    source: 'restock',
+    reference: packageReference ?? null,
+    note: packageReference
+      ? `Returned from deleted package ${packageReference}`
+      : 'Returned from deleted package',
+  })
 }

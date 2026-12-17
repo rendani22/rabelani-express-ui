@@ -20,6 +20,7 @@
 import { supabase } from '@/lib/supabase'
 import { config } from '@/lib/config'
 import { logger } from '@/lib/logger'
+import { deductStock, returnStock } from '@/lib/api/inventory'
 import { PACKAGE_STATUS } from '@/lib/status'
 import type {
   Package,
@@ -149,150 +150,6 @@ async function callEdgeFunction<T>(
   } catch {
     logger.error('Failed to parse package response', { op: 'packages.parse', text })
     throw new Error(text || 'Invalid response from server')
-  }
-}
-
-/**
- * Inserts an inventory movement audit row. Fire-and-forget — errors are logged
- * but do not propagate. The `user_id` is resolved from the current auth session.
- *
- * Ported from `InventoryService.logMovement` (the private query the inventory
- * service performs) so the delete/restore stock reconciliation keeps its audit
- * trail without depending on an Angular-only inventory service.
- */
-async function logInventoryMovement(payload: {
-  item_id: string
-  delta: number
-  quantity_before: number
-  quantity_after: number
-  source: string
-  reference?: string | null
-  note?: string | null
-}): Promise<void> {
-  const userId = await currentUserId()
-
-  const { error } = await supabase.from('inventory_movements').insert({
-    item_id: payload.item_id,
-    user_id: userId,
-    delta: payload.delta,
-    quantity_before: payload.quantity_before,
-    quantity_after: payload.quantity_after,
-    source: payload.source,
-    reference: payload.reference ?? null,
-    note: payload.note ?? null,
-  })
-
-  if (error) {
-    logger.warn(error, { op: 'packages.logMovement' })
-  }
-}
-
-/**
- * Reads current on-hand quantities for the given inventory item ids. Replaces
- * the Angular inventory service's in-memory `_items()` signal cache that was
- * used to compute movement `quantity_before` values.
- */
-async function readInventoryQuantities(
-  ids: readonly string[]
-): Promise<Map<string, number>> {
-  const map = new Map<string, number>()
-  if (!ids.length) return map
-
-  const { data } = await supabase
-    .from('inventory_items')
-    .select('id, quantity')
-    .in('id', ids as string[])
-
-  for (const row of (data ?? []) as Array<{ id: string; quantity: number }>) {
-    map.set(row.id, row.quantity)
-  }
-  return map
-}
-
-/**
- * Return stock to inventory for a list of items previously consumed by a
- * package (e.g. when an order is deleted). Ported from
- * `InventoryService.returnStock`: increments quantities via the atomic
- * `decrement_inventory_quantity` RPC (negative decrement = addition) and logs a
- * `restock` movement. Errors are non-fatal — the caller decides whether to
- * surface them.
- */
-async function returnStock(
-  items: Array<{ inventoryItemId: string; quantity: number }>,
-  packageReference?: string
-): Promise<void> {
-  if (!items.length) return
-
-  const beforeMap = await readInventoryQuantities(
-    items.map((i) => i.inventoryItemId)
-  )
-
-  // Increment in parallel using the existing atomic RPC with a negative
-  // decrement (i.e. an addition). The RPC performs a straight subtraction
-  // so passing a negative value adds stock.
-  await Promise.all(
-    items.map(({ inventoryItemId, quantity }) =>
-      supabase.rpc('decrement_inventory_quantity', {
-        item_id: inventoryItemId,
-        decrement_by: -quantity,
-      })
-    )
-  )
-
-  for (const { inventoryItemId, quantity } of items) {
-    const quantityBefore = beforeMap.get(inventoryItemId) ?? 0
-    const quantityAfter = quantityBefore + quantity
-    await logInventoryMovement({
-      item_id: inventoryItemId,
-      delta: quantity,
-      quantity_before: quantityBefore,
-      quantity_after: quantityAfter,
-      source: 'restock',
-      reference: packageReference ?? null,
-      note: packageReference
-        ? `Returned from deleted package ${packageReference}`
-        : 'Returned from deleted package',
-    })
-  }
-}
-
-/**
- * Deduct stock for a list of items consumed by a package. Ported from
- * `InventoryService.deductStock`: parallel atomic decrements via the
- * `decrement_inventory_quantity` RPC (stock may go negative) plus a
- * `package_deduct` movement per item. Errors are non-fatal.
- */
-async function deductStock(
-  items: Array<{ inventoryItemId: string; quantity: number }>,
-  packageReference?: string
-): Promise<void> {
-  if (!items.length) return
-
-  const beforeMap = await readInventoryQuantities(
-    items.map((i) => i.inventoryItemId)
-  )
-
-  await Promise.all(
-    items.map(({ inventoryItemId, quantity }) =>
-      supabase.rpc('decrement_inventory_quantity', {
-        item_id: inventoryItemId,
-        decrement_by: quantity,
-      })
-    )
-  )
-
-  for (const { inventoryItemId, quantity } of items) {
-    const quantityBefore = beforeMap.get(inventoryItemId) ?? 0
-    // Allow negative quantities to represent allocated/backordered stock
-    const quantityAfter = quantityBefore - quantity
-    await logInventoryMovement({
-      item_id: inventoryItemId,
-      delta: quantityAfter - quantityBefore,
-      quantity_before: quantityBefore,
-      quantity_after: quantityAfter,
-      source: 'package_deduct',
-      reference: packageReference ?? null,
-    })
   }
 }
 
@@ -1131,6 +988,37 @@ export async function getPoRestrictedInventoryIds(
   }
 }
 
+const POD_COLUMNS =
+  'id, package_id, pod_reference, pdf_url, ' +
+  'receiver_name, receiver_employee_number, receiver_phone, receiver_signature, ' +
+  'witness_name, witness_employee_number, witness_phone, witness_signature, ' +
+  'completed_at, completed_by, staff_name, completion_status, delivery_photo_url'
+
+/** Ids per `.in()` filter — keeps the PostgREST GET URL well under proxy limits. */
+const POD_BATCH_SIZE = 100
+
+/**
+ * POD records for many packages, keyed by package id, in one request per
+ * {@link POD_BATCH_SIZE} packages (instead of one per package). Packages with
+ * no POD are absent from the map. Throws on a read error so callers can tell
+ * "no POD" apart from "couldn't load".
+ */
+export async function getPodsForPackages(
+  packageIds: readonly string[],
+): Promise<Map<string, PodRecord>> {
+  const map = new Map<string, PodRecord>()
+  const ids = [...new Set(packageIds)]
+  for (let i = 0; i < ids.length; i += POD_BATCH_SIZE) {
+    const { data, error } = await supabase
+      .from('pods')
+      .select(POD_COLUMNS)
+      .in('package_id', ids.slice(i, i + POD_BATCH_SIZE))
+    if (error) throw error
+    for (const row of (data ?? []) as unknown as PodRecord[]) map.set(row.package_id, row)
+  }
+  return map
+}
+
 /**
  * Fetch the proof-of-delivery record (receiver/witness details + signatures)
  * for a package, or null if none exists. Ported from `getPodForPackage`.
@@ -1139,12 +1027,7 @@ export async function getPodForPackage(packageId: string): Promise<PodRecord | n
   try {
     const { data, error } = await supabase
       .from('pods')
-      .select(
-        'id, package_id, pod_reference, pdf_url, ' +
-          'receiver_name, receiver_employee_number, receiver_phone, receiver_signature, ' +
-          'witness_name, witness_employee_number, witness_phone, witness_signature, ' +
-          'completed_at, completed_by, staff_name, completion_status, delivery_photo_url'
-      )
+      .select(POD_COLUMNS)
       .eq('package_id', packageId)
       .maybeSingle()
 
