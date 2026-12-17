@@ -522,46 +522,62 @@ serve(async (req) => {
 
           // Negative inventory is intentionally allowed (see migration
           // 20260517123000_allow_negative_inventory), so we only validate row
-          // existence and then apply the aggregated deltas.
+          // existence and then apply the aggregated deltas — in ONE atomic
+          // statement (adjust_inventory_quantities) rather than one UPDATE per
+          // item. The RPC also reports the true before/after quantities, so
+          // the movement rows are correct even under concurrent edits.
+          const deltaPayload = Array.from(inventoryDeltas)
+            .filter(([invId, delta]) => delta !== 0 && invMap.has(invId))
+            .map(([item_id, delta]) => ({ item_id, delta }))
 
-          // Apply each adjustment + queue movement rows.
-          for (const [invId, delta] of inventoryDeltas) {
-            const inv = invMap.get(invId)
-            if (!inv || delta === 0) continue
-            const newQty = inv.quantity + delta
-            const { error: updErr } = await adminClient
-              .from('inventory_items')
-              .update({ quantity: newQty })
-              .eq('id', invId)
-            if (updErr) {
+          if (deltaPayload.length > 0) {
+            const { data: adjusted, error: adjErr } = await adminClient
+              .rpc('adjust_inventory_quantities', { p_deltas: deltaPayload })
+            if (adjErr) {
               return new Response(
-                JSON.stringify({ error: 'Failed to update inventory', details: updErr.message }),
+                JSON.stringify({ error: 'Failed to update inventory', details: adjErr.message }),
                 { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
               )
             }
-            movementInserts.push({
-              item_id: invId,
-              user_id: callingUser.id,
-              delta,
-              quantity_before: inv.quantity,
-              quantity_after: newQty,
-              source: 'manual_edit',
-              reference: existingPackage.reference,
-              note: delta > 0
-                ? `Returned to stock from package edit (${existingPackage.reference})`
-                : `Additional deduction from package edit (${existingPackage.reference})`
-            })
+
+            for (const a of (adjusted ?? []) as Array<{ item_id: string; quantity_before: number; quantity_after: number }>) {
+              const delta = a.quantity_after - a.quantity_before
+              movementInserts.push({
+                item_id: a.item_id,
+                user_id: callingUser.id,
+                delta,
+                quantity_before: a.quantity_before,
+                quantity_after: a.quantity_after,
+                source: 'manual_edit',
+                reference: existingPackage.reference,
+                note: delta > 0
+                  ? `Returned to stock from package edit (${existingPackage.reference})`
+                  : `Additional deduction from package edit (${existingPackage.reference})`
+              })
+            }
           }
         }
 
         // Mutate package_items: updates, then deletes, then inserts.
-        for (const u of updatePayloads) {
-          const row = targetMap.get(u.id)!
-          if (row.quantity === u.quantity) continue
+        // Quantity changes go in one upsert keyed on id (every row is known to
+        // exist and belong to this package — see targetMap above). Each row
+        // carries its NOT NULL columns unchanged so the INSERT arm is valid;
+        // the conflict arm only changes quantity, and the
+        // guard_boxed_package_item BEFORE UPDATE trigger still fires per row.
+        const changedItems = updatePayloads
+          .map(u => ({ u, row: targetMap.get(u.id)! }))
+          .filter(({ u, row }) => row.quantity !== u.quantity)
+          .map(({ u, row }) => ({
+            id: row.id,
+            package_id: row.package_id,
+            description: row.description,
+            inventory_item_id: row.inventory_item_id,
+            quantity: u.quantity
+          }))
+        if (changedItems.length > 0) {
           const { error: updItemErr } = await adminClient
             .from('package_items')
-            .update({ quantity: u.quantity })
-            .eq('id', u.id)
+            .upsert(changedItems, { onConflict: 'id' })
           if (updItemErr) {
             return new Response(
               JSON.stringify({ error: 'Failed to update package item', details: updItemErr.message }),

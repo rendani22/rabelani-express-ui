@@ -87,6 +87,5 @@ export function useCompanies() {
   return useQuery({
     queryKey: ['companies'],
     queryFn: listCompanies,
-    staleTime: 5 * 60_000,
   })
 }

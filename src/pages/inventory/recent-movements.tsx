@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { ArrowLeft, Download, History, Package as PackageIcon, RefreshCw } from 'lucide-react'
@@ -30,22 +30,23 @@ export function RecentMovementsPage() {
   const movements = useMemo(() => data ?? [], [data])
 
   // Resolve staff display names for movement authors (best-effort; RLS may block).
-  const [userNames, setUserNames] = useState<Record<string, string>>({})
-  useEffect(() => {
-    const ids = [...new Set(movements.map((m) => m.user_id).filter((id): id is string => !!id))]
-    if (ids.length === 0) return
-    let cancelled = false
-    getStaffNamesByIds(ids).then((map) => {
-      if (cancelled) return
-      // fall back to short placeholders for ids the query didn't return
-      const filled = { ...map }
-      for (const id of ids) if (!filled[id]) filled[id] = `Staff (${id.slice(0, 8)})`
-      setUserNames(filled)
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [movements])
+  // Cached under ['staff', …] so it shares the staff reference tier and is
+  // refreshed by any staff edit.
+  const authorIds = useMemo(
+    () => [...new Set(movements.map((m) => m.user_id).filter((id): id is string => !!id))].sort(),
+    [movements],
+  )
+  const authorNames = useQuery({
+    queryKey: ['staff', 'names', authorIds],
+    queryFn: () => getStaffNamesByIds(authorIds),
+    enabled: authorIds.length > 0,
+  })
+  const userNames = useMemo(() => {
+    // fall back to short placeholders for ids the query didn't return
+    const filled: Record<string, string> = { ...(authorNames.data ?? {}) }
+    if (authorNames.data) for (const id of authorIds) if (!filled[id]) filled[id] = `Staff (${id.slice(0, 8)})`
+    return filled
+  }, [authorNames.data, authorIds])
 
   const userDisplay = (userId: string | null) => (!userId ? 'System' : userNames[userId] ?? '—')
 

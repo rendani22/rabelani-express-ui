@@ -51,6 +51,7 @@ export default defineConfig({
         'src/lib/audit-log.ts',
         'src/lib/driver-status.ts',
         'src/lib/invite-status.ts',
+        'src/lib/query-cache.ts',
         'src/lib/package-timeline.ts',
         'src/lib/inventory-movements.ts',
         'src/lib/box-label.ts',

@@ -1,8 +1,8 @@
 import JSZip from 'jszip'
-import { getPodForPackage } from '@/lib/api/packages'
+import { getPodsForPackages } from '@/lib/api/packages'
 import { generatePodPdfBlob } from '@/lib/pod-pdf'
 import { logger } from '@/lib/logger'
-import type { Package } from '@/lib/models/package'
+import type { Package, PodRecord } from '@/lib/models/package'
 
 export interface PodExportResult {
   zipped: number
@@ -37,20 +37,20 @@ export async function downloadPodsZip(
   let zipped = 0
   const skippedRefs: string[] = []
 
+  // One batched read up front serves every package: the stored PDF's URL lives
+  // on the POD row, so there is no per-package round trip.
+  let pods: Map<string, PodRecord>
+  try {
+    pods = await getPodsForPackages(packages.map((p) => p.id))
+  } catch (err) {
+    logger.warn(err, { op: 'pod.zip.fetchRecords', count: packages.length })
+    pods = new Map()
+  }
+
   for (const pkg of packages) {
     const fileName = `POD-${pkg.reference}${pkg.po_number ? `-${pkg.po_number}` : ''}.pdf`
 
-    // One read serves both paths: the stored PDF's URL lives on the POD row.
-    // (It used to come from get_pod_lock_status, which cost a second round trip
-    // per package and has been dropped along with the POD lock.)
-    let pod
-    try {
-      pod = await getPodForPackage(pkg.id)
-    } catch (err) {
-      logger.warn(err, { op: 'pod.zip.fetchRecord', reference: pkg.reference })
-      skippedRefs.push(pkg.reference)
-      continue
-    }
+    const pod = pods.get(pkg.id)
     if (!pod) {
       skippedRefs.push(pkg.reference)
       continue

@@ -10,6 +10,7 @@ import { AuthProvider } from '@/lib/auth'
 import { ErrorBoundary } from '@/components/error-boundary'
 import { installGlobalErrorHandlers, logger } from '@/lib/logger'
 import { startUptimeReporting } from '@/lib/uptime'
+import { applyCacheTiers } from '@/lib/query-cache'
 import './index.css'
 import App from './App.tsx'
 
@@ -32,6 +33,8 @@ const queryClient = new QueryClient({
     queries: { staleTime: 30_000, refetchOnWindowFocus: false, retry: 1 },
   },
 })
+// Longer staleTime/gcTime for rarely-changing reference data (see lib/query-cache.ts).
+applyCacheTiers(queryClient)
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
